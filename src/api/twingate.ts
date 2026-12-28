@@ -151,11 +151,16 @@ export class TwingateApi {
 
     try {
       const allResources: ResourceListItem[] = [];
+      const seenResourceIds = new Set<string>();
+      const seenCursors = new Set<string>();
+      // Hard stop so a malformed/repeating pageInfo can never spin the
+      // worker until it runs out of memory (100 pages x 100 = 10k resources).
+      const MAX_PAGES = 100;
       let hasNextPage = true;
       let cursor: string | null = null;
       let pageCount = 0;
 
-      while (hasNextPage) {
+      while (hasNextPage && pageCount < MAX_PAGES) {
         pageCount++;
         const pageStartTime = Date.now();
 
@@ -206,15 +211,52 @@ export class TwingateApi {
           };
         });
 
-        allResources.push(...resources);
-        hasNextPage = data.resources.pageInfo.hasNextPage;
-        cursor = data.resources.pageInfo.endCursor;
+        for (const resource of resources) {
+          if (!seenResourceIds.has(resource.id)) {
+            seenResourceIds.add(resource.id);
+            allResources.push(resource);
+          }
+        }
+
+        const { hasNextPage: nextPage, endCursor } =
+          data.resources.pageInfo;
+        // Stop on any pageInfo that cannot advance: no edges, a missing
+        // cursor, or a cursor we have already requested with. Previously
+        // this loop trusted hasNextPage alone, so a repeating endCursor
+        // refetched the same page forever, growing allResources until
+        // the worker was killed for exceeding its memory limit.
+        if (
+          !nextPage ||
+          resources.length === 0 ||
+          !endCursor ||
+          endCursor === cursor ||
+          seenCursors.has(endCursor)
+        ) {
+          if (nextPage) {
+            DebugLogger.error(
+              "Stopping resource pagination: pageInfo did not advance",
+              { pageCount, endCursor, resourceCount: resources.length },
+            );
+          }
+          hasNextPage = false;
+        } else {
+          seenCursors.add(endCursor);
+          cursor = endCursor;
+        }
 
         DebugLogger.debug(`Page ${pageCount} processed`, {
           newResourceCount: resources.length,
           totalResourceCount: allResources.length,
           hasNextPage,
         });
+      }
+
+      if (hasNextPage && pageCount >= MAX_PAGES) {
+        DebugLogger.error(
+          `Stopping resource pagination at MAX_PAGES=${MAX_PAGES}; ` +
+            "results may be truncated",
+          { totalResourceCount: allResources.length },
+        );
       }
 
       const totalDuration = Date.now() - startTime;
